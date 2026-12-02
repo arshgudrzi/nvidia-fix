@@ -22,6 +22,21 @@ sudo cat /sys/module/nvidia_drm/parameters/modeset   # N = this bug
 for c in /sys/class/drm/card*-*; do echo "$c: $(cat $c/status)"; done   # no card1-HDMI-A-*
 ```
 
+### Second issue: HDMI only works after a warm reboot
+
+With the above fixed, HDMI still was not detected after a cold power-on, only after a
+reboot. The kernel side is identical in both cases (same cmdline, `modeset=Y`, connectors
+present); the difference is that X/KScreen sees `HDMI-1-0` as disconnected on a cold boot.
+Cause: the driver enables Runtime D3 (`/proc/driver/nvidia/gpus/*/power` shows
+`Runtime D3 status: Enabled (fine-grained)`). The dGPU powers off while idle and misses the
+HDMI hotplug when the monitor wakes up later than the first probe. On a warm reboot the
+monitor is already awake, so it is detected.
+
+Fix: `nvidia.NVreg_DynamicPowerManagement=0x00` on the kernel cmdline keeps the dGPU powered.
+Cost: a few watts more on battery. Skip with `--keep-rtd3` if you prefer battery life and can
+live with replugging the cable. The cmdline form uses the module's internal name, so it works
+despite Debian's renamed module files.
+
 Note: Debian renames the module *files* (`nvidia-current-drm`), but the loaded module is
 `nvidia_drm`. Use the internal name for sysfs paths.
 
@@ -33,19 +48,25 @@ Note: Debian renames the module *files* (`nvidia-current-drm`), but the loaded m
    running kernel (skip with `--skip-install`).
 2. Writes `/etc/modprobe.d/blacklist-nouveau.conf` if missing.
 3. Backs up `/etc/default/grub` (timestamped), then appends to
-   `GRUB_CMDLINE_LINUX_DEFAULT`: `modprobe.blacklist=nouveau` and `nvidia-drm.modeset=1`.
+   `GRUB_CMDLINE_LINUX_DEFAULT`: `modprobe.blacklist=nouveau`, `nvidia-drm.modeset=1` and
+   `nvidia.NVreg_DynamicPowerManagement=0x00` (the latter skipped with `--keep-rtd3`).
    Handles single or double quotes, never duplicates, never touches other parameters
    (LUKS `cryptdevice=`/`root=` stay intact). Aborts without writing if the result looks wrong.
 4. `update-initramfs -u -k all`, `update-grub`.
 5. Does **not** reboot. You do.
 
+All changes live in `/etc/default/grub`, `/etc/modprobe.d` and the initramfs, so this is a
+**one-time run per machine**. Running it again is safe (nothing is duplicated) but not needed.
+
 ```bash
 sudo ./parrot-nvidia-fix.sh              # full run
 sudo ./parrot-nvidia-fix.sh --skip-install   # driver already installed, just fix boot params
+sudo ./parrot-nvidia-fix.sh --keep-rtd3  # don't disable dGPU power management
 sudo ./parrot-nvidia-fix.sh --check      # read-only state report
 ```
 
-After reboot, `--check` should show: nouveau not loaded, nvidia loaded, `modeset: Y`, and an
+After reboot, `--check` should show: nouveau not loaded, nvidia loaded, `modeset: Y`,
+`rtd3: Disabled`, and an
 `HDMI-A-*` connector under the `nvidia` driver. Plug the cable in first, connector status is only live with a cable.
 
 ## Rollback
@@ -109,6 +130,7 @@ and check `hashcat -I` lists the GPU and not only a CPU/pocl device.
 |---|---|
 | `nvidia-smi` cannot communicate with the driver | nouveau still loaded (`lsmod`), Secure Boot blocking the module, or DKMS not built for the booted kernel (`dkms status`). `dmesg \| grep -iE 'nvidia\|nvrm'` |
 | nouveau still loads after the fix | stale initramfs for the booted kernel: `sudo update-initramfs -u -k $(uname -r)`; confirm `modprobe.blacklist=nouveau` in `/proc/cmdline` |
+| HDMI only works after a reboot / replug | Runtime D3, see "Second issue" above; `--check` should say `rtd3: Disabled` |
 | `modeset` still `N` after reboot | parameter not on the cmdline (`cat /proc/cmdline`); check the grub line and that `update-grub` ran |
 | Connector exists but KDE ignores it / flicker | Wayland on the old 550 branch is rough (no explicit sync); try the Plasma (X11) session |
 | No HDMI connector even with modeset `Y` and cable in | port may be routed elsewhere (MUX / BIOS GPU mode, or USB-C DP alt mode lives on the AMD side); not covered here |
